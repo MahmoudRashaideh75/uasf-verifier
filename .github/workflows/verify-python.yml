@@ -36,6 +36,7 @@ jobs:
       - name: Acceptance tests against a local server
         run: |
           mkdir -p data && export DB_PATH=$PWD/data/app.db
+          export OWNER_EMAIL=owner@example.com OWNER_PASSWORD=uasf-test-password  # the test owner, STACK.md
           uvicorn app.main:app --port 8000 & sleep 3
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/acceptance.xml
       - name: Requirement trace

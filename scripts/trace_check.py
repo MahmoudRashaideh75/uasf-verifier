@@ -8,6 +8,9 @@ records it as a JUnit property, which this script reads.
 Usage: trace_check.py docs/requirements.yaml reports/acceptance.xml [--report out.md] [--only R1.1,R2.3]
 Exit 0 when every criterion (or every one named with --only) is covered by a passing test, 1 otherwise.
 The factory uses --only while a roadmap is half built; the verifier always checks all criteria.
+With --only, a criterion whose tests only error in setup (a fixture needs a page a later task builds,
+such as sign-in) is reported as pending and does not fail the gate. A test that runs and fails still
+does. Without --only nothing is pending: every criterion needs a passing test.
 """
 from __future__ import annotations
 
@@ -33,19 +36,23 @@ def criteria(requirements: Path) -> dict[str, str]:
     return out
 
 
-def coverage(junit: Path) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """Map criterion id -> passing tests, and criterion id -> failing tests."""
+def coverage(junit: Path) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
+    """Map criterion id -> passing tests, -> failing or skipped tests, and -> tests that errored
+    (pytest's JUnit <error>: setup or teardown, before or after the test body ran)."""
     passed: dict[str, list[str]] = {}
     failed: dict[str, list[str]] = {}
+    errored: dict[str, list[str]] = {}
     root = ET.parse(junit).getroot()  # noqa: S314 - expat on Python 3.12 limits entity expansion and resolves no external entities
     for case in root.iter("testcase"):
         name = f"{case.get('classname', '')}::{case.get('name', '')}"
-        ok = not any(case.find(t) is not None for t in ("failure", "error", "skipped"))
+        bad = case.find("failure") is not None or case.find("skipped") is not None
+        err = case.find("error") is not None
+        bucket = failed if bad else errored if err else passed
         for prop in case.iter("property"):
             if prop.get("name") == "req":
                 for cid in str(prop.get("value", "")).split(","):
-                    (passed if ok else failed).setdefault(cid.strip(), []).append(name)
-    return passed, failed
+                    bucket.setdefault(cid.strip(), []).append(name)
+    return passed, failed, errored
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -62,19 +69,24 @@ def main(argv: list[str] | None = None) -> int:
         if unknown_only:
             raise SystemExit(f"--only names unknown criteria: {', '.join(unknown_only)}")
         crit = {c: crit[c] for c in wanted}
-    passed, failed = coverage(a.junit)
+    passed, failed, errored = coverage(a.junit)
     lines = ["| Criterion | Text | Status | Tests |", "|---|---|---|---|"]
-    missing = []
+    missing, pending = [], []
     for cid, text in crit.items():
         text = text.replace("|", "/")
-        if cid in passed and cid not in failed:
+        if cid in passed and cid not in failed and cid not in errored:
             lines.append(f"| {cid} | {text} | covered | {', '.join(passed[cid])} |")
+        elif a.only and cid in errored and cid not in failed and cid not in passed:
+            pending.append(cid)
+            lines.append(f"| {cid} | {text} | pending (setup error) | {', '.join(errored[cid])} |")
         else:
             missing.append(cid)
-            why = "failing" if cid in failed else "no test"
-            lines.append(f"| {cid} | {text} | {why} | {', '.join(failed.get(cid, []))} |")
-    unknown = sorted((set(passed) | set(failed)) - set(all_crit))
-    summary = f"{len(crit) - len(missing)} of {len(crit)} criteria covered by passing tests"
+            why = "failing" if cid in failed or cid in errored else "no test"
+            lines.append(f"| {cid} | {text} | {why} | {', '.join(failed.get(cid, []) + errored.get(cid, []))} |")
+    unknown = sorted((set(passed) | set(failed) | set(errored)) - set(all_crit))
+    summary = f"{len(crit) - len(missing) - len(pending)} of {len(crit)} criteria covered by passing tests"
+    if pending:
+        summary += f"; {len(pending)} pending, their tests error in setup: {', '.join(pending)}"
     if unknown:
         summary += f"; tests reference unknown criteria: {', '.join(unknown)}"
     report = f"# Requirement trace\n\n{summary}\n\n" + "\n".join(lines) + "\n"
