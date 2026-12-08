@@ -1,0 +1,105 @@
+# UASF verifier for python-sqlite apps: the judge. Called by each app repository.
+# It runs on fresh GitHub machines, never on the factory VPS. Only a release that passes
+# every gate and the clean install is signed; the VPS deploys signed images only.
+name: verify-python
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # The verifier's own toolchain, pinned so a new tool release cannot change a verdict.
+  # Kept in step with infra/sandbox/Dockerfile.tools and the factory CI.
+  TOOLS: pytest==8.3.4 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2 pip-audit==2.10.1 semgrep==1.188.0
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install
+        run: pip install -q -r requirements.txt $TOOLS  # unquoted on purpose: a list of pins
+      - name: Frozen tests and CI unchanged
+        uses: MahmoudRashaideh75/uasf-verifier/frozen@main
+      - name: Lint
+        run: ruff check .
+      - name: Unit tests
+        run: pytest -q tests/unit --junitxml=reports/unit.xml
+      - name: Acceptance tests against a local server
+        run: |
+          mkdir -p data && export DB_PATH=$PWD/data/app.db
+          uvicorn app.main:app --port 8000 & sleep 3
+          BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/acceptance.xml
+      - name: Requirement trace
+        uses: MahmoudRashaideh75/uasf-verifier/trace@main
+      - name: Static analysis (Semgrep)
+        run: semgrep scan --config p/python --config p/secrets --error --severity ERROR --quiet
+      - name: Dependency audit
+        run: pip-audit -r requirements.txt --strict
+      - name: Secrets in history (gitleaks)
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 detect --source /repo --no-banner
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: gate-reports, path: reports/ }
+
+  release:
+    needs: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t app:candidate .
+      - name: Image scan (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: app:candidate
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+      - name: Clean install on this fresh machine
+        run: |
+          APP_IMAGE=app:candidate APP_PORT=8000 docker compose -p clean up -d
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/healthz && break; sleep 2; done
+          pip install -q $TOOLS
+          BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/clean-install.xml
+          docker compose -p clean down -v
+      - name: Trace on the clean install
+        uses: MahmoudRashaideh75/uasf-verifier/trace@main
+        with: { junit: reports/clean-install.xml }
+      - name: Push
+        id: push
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tag="${IMAGE}:${GITHUB_SHA}"
+          docker tag app:candidate "$tag" && docker push "$tag"
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$tag" | cut -d@ -f2)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: reports/sbom.spdx.json
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image and attach SBOM (keyless, identity = this workflow)
+        run: |
+          ref="${IMAGE}@${{ steps.push.outputs.digest }}"
+          cosign sign --yes "$ref"
+          cosign attest --yes --type spdxjson --predicate reports/sbom.spdx.json "$ref"
+      - name: Release record
+        run: |
+          echo "{\"image\": \"${IMAGE}@${{ steps.push.outputs.digest }}\", \"commit\": \"${GITHUB_SHA}\"}" > reports/release.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: release-reports, path: reports/ }

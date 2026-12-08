@@ -1,0 +1,12 @@
+name: uasf-trace
+description: Requirement trace gate. Every acceptance criterion must be covered by a passing test.
+inputs:
+  requirements: { description: requirements file, default: docs/requirements.yaml }
+  junit: { description: acceptance JUnit report, default: reports/acceptance.xml }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        pip install -q pyyaml
+        python "${{ github.action_path }}/../scripts/trace_check.py" "${{ inputs.requirements }}" "${{ inputs.junit }}" --report reports/trace.md

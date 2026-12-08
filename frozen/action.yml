@@ -1,0 +1,7 @@
+name: uasf-frozen
+description: Fails if frozen paths differ from the manifest written when they were frozen.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: python "${{ github.action_path }}/../scripts/frozen_check.py" verify docs/frozen.sha256
