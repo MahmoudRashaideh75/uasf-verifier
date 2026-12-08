@@ -37,16 +37,19 @@ def criteria(requirements: Path) -> dict[str, str]:
 
 
 def coverage(junit: Path) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
-    """Map criterion id -> passing tests, -> failing or skipped tests, and -> tests that errored
-    (pytest's JUnit <error>: setup or teardown, before or after the test body ran)."""
+    """Map criterion id -> passing tests, -> failing or skipped tests, and -> tests that errored in
+    setup (pytest's JUnit <error message="failed on setup ...">: the test body never ran). A teardown
+    error counts as failing: the body ran, and cleanup broke."""
     passed: dict[str, list[str]] = {}
     failed: dict[str, list[str]] = {}
     errored: dict[str, list[str]] = {}
     root = ET.parse(junit).getroot()  # noqa: S314 - expat on Python 3.12 limits entity expansion and resolves no external entities
     for case in root.iter("testcase"):
         name = f"{case.get('classname', '')}::{case.get('name', '')}"
-        bad = case.find("failure") is not None or case.find("skipped") is not None
-        err = case.find("error") is not None
+        errors = case.findall("error")
+        setup_error = bool(errors) and all(e.get("message", "").startswith("failed on setup") for e in errors)
+        bad = case.find("failure") is not None or case.find("skipped") is not None or (errors and not setup_error)
+        err = setup_error
         bucket = failed if bad else errored if err else passed
         for prop in case.iter("property"):
             if prop.get("name") == "req":
