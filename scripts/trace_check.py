@@ -5,16 +5,21 @@ Every acceptance criterion in docs/requirements.yaml must be covered by at least
 acceptance test. Tests declare coverage with @pytest.mark.req("R1.1"); the template's conftest
 records it as a JUnit property, which this script reads.
 
-Usage: trace_check.py docs/requirements.yaml reports/acceptance.xml [--report out.md] [--only R1.1,R2.3]
+Usage: trace_check.py docs/requirements.yaml reports/acceptance.xml [--report out.md] [--json out.json]
+                      [--only R1.1,R2.3 [--must R1.1]]
 Exit 0 when every criterion (or every one named with --only) is covered by a passing test, 1 otherwise.
 The factory uses --only while a roadmap is half built; the verifier always checks all criteria.
-With --only, a criterion whose tests only error in setup (a fixture needs a page a later task builds,
-such as sign-in) is reported as pending and does not fail the gate. A test that runs and fails still
-does. Without --only nothing is pending: every criterion needs a passing test.
+With --must (the factory, while a roadmap is half built), only the criteria named there must be
+covered: the ones that already passed after an earlier task, so a regression fails the task. Other
+--only criteria that are not covered yet are reported as pending: their frozen tests may need pages a
+later task builds. Without --must, --only criteria must all be covered, except that a criterion whose
+tests only error in setup is pending. Without --only nothing is pending: every criterion needs a
+passing test (the factory's final gate and the verifier).
 """
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -64,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("junit", type=Path)
     ap.add_argument("--report", type=Path)
     ap.add_argument("--only", default="", help="comma-separated criterion ids to check")
+    ap.add_argument("--must", default=None, help="with --only: the ids that must be covered; the rest may be pending")
+    ap.add_argument("--json", type=Path, help="write covered, pending and missing ids here")
     a = ap.parse_args(argv)
     crit = all_crit = criteria(a.requirements)
     if a.only:
@@ -72,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         if unknown_only:
             raise SystemExit(f"--only names unknown criteria: {', '.join(unknown_only)}")
         crit = {c: crit[c] for c in wanted}
+    must = None if a.must is None else {c.strip() for c in a.must.split(",") if c.strip()}
     passed, failed, errored = coverage(a.junit)
     lines = ["| Criterion | Text | Status | Tests |", "|---|---|---|---|"]
     missing, pending = [], []
@@ -79,6 +87,10 @@ def main(argv: list[str] | None = None) -> int:
         text = text.replace("|", "/")
         if cid in passed and cid not in failed and cid not in errored:
             lines.append(f"| {cid} | {text} | covered | {', '.join(passed[cid])} |")
+        elif a.only and must is not None and cid not in must:
+            pending.append(cid)
+            tests = failed.get(cid, []) + errored.get(cid, [])
+            lines.append(f"| {cid} | {text} | pending (not passing yet) | {', '.join(tests)} |")
         elif a.only and cid in errored and cid not in failed and cid not in passed:
             pending.append(cid)
             lines.append(f"| {cid} | {text} | pending (setup error) | {', '.join(errored[cid])} |")
@@ -89,12 +101,17 @@ def main(argv: list[str] | None = None) -> int:
     unknown = sorted((set(passed) | set(failed) | set(errored)) - set(all_crit))
     summary = f"{len(crit) - len(missing) - len(pending)} of {len(crit)} criteria covered by passing tests"
     if pending:
-        summary += f"; {len(pending)} pending, their tests error in setup: {', '.join(pending)}"
+        summary += f"; {len(pending)} pending: {', '.join(pending)}"
+    if missing and must is not None:
+        summary += f"; no longer passing (passed after an earlier task): {', '.join(missing)}"
     if unknown:
         summary += f"; tests reference unknown criteria: {', '.join(unknown)}"
     report = f"# Requirement trace\n\n{summary}\n\n" + "\n".join(lines) + "\n"
     if a.report:
         a.report.write_text(report)
+    if a.json:
+        covered = [c for c in crit if c not in missing and c not in pending]
+        a.json.write_text(json.dumps({"covered": covered, "pending": pending, "missing": missing}))
     print(summary)
     return 0 if not missing and not unknown else 1
 
