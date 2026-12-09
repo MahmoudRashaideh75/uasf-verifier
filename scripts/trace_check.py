@@ -91,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
             pending.append(cid)
             tests = failed.get(cid, []) + errored.get(cid, [])
             lines.append(f"| {cid} | {text} | pending (not passing yet) | {', '.join(tests)} |")
-        elif a.only and cid in errored and cid not in failed and cid not in passed:
+        elif a.only and must is None and cid in errored and cid not in failed and cid not in passed:
             pending.append(cid)
             lines.append(f"| {cid} | {text} | pending (setup error) | {', '.join(errored[cid])} |")
         else:
