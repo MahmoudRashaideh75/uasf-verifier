@@ -63,6 +63,24 @@ def coverage(junit: Path) -> tuple[dict[str, list[str]], dict[str, list[str]], d
     return passed, failed, errored
 
 
+def failure_details(junit: Path, tests: list[str], limit: int = 3, lines: int = 40) -> str:
+    """The failure text pytest recorded for the first few of these tests, so whoever fixes a failing
+    criterion sees why its own tests failed, not the first failure of some other, pending test."""
+    wanted, out = set(tests), []
+    root = ET.parse(junit).getroot()  # noqa: S314 - as in coverage()
+    for case in root.iter("testcase"):
+        name = f"{case.get('classname', '')}::{case.get('name', '')}"
+        if name not in wanted:
+            continue
+        for el in [*case.findall("failure"), *case.findall("error")]:
+            body = "\n".join((el.text or el.get("message", "")).strip().splitlines()[:lines])
+            out.append(f"== {name}\n{body}")
+            break
+        if len(out) >= limit:
+            break
+    return "\n".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("requirements", type=Path)
@@ -103,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     if pending:
         summary += f"; {len(pending)} pending: {', '.join(pending)}"
     if missing and must is not None:
-        summary += f"; no longer passing (passed after an earlier task): {', '.join(missing)}"
+        summary += f"; failing but must pass (own criteria, or passed after an earlier task): {', '.join(missing)}"
     if unknown:
         summary += f"; tests reference unknown criteria: {', '.join(unknown)}"
     report = f"# Requirement trace\n\n{summary}\n\n" + "\n".join(lines) + "\n"
@@ -113,6 +131,10 @@ def main(argv: list[str] | None = None) -> int:
         covered = [c for c in crit if c not in missing and c not in pending]
         a.json.write_text(json.dumps({"covered": covered, "pending": pending, "missing": missing}))
     print(summary)
+    if missing:
+        details = failure_details(a.junit, [t for c in missing for t in failed.get(c, []) + errored.get(c, [])])
+        if details:
+            print("== why the failing criteria fail\n" + details)
     return 0 if not missing and not unknown else 1
 
 
