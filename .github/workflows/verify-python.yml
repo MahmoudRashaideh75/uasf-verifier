@@ -83,7 +83,10 @@ jobs:
         run: |
           trivy image --quiet --format json --severity HIGH,CRITICAL --ignore-unfixed app:candidate \
             | jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]?
-                     | "finding: \(.PkgName) \(.InstalledVersion) \(.VulnerabilityID), fixed in \(.FixedVersion // "?"), found in \(.PkgPath // $t)"'
+                     | "finding: \(.PkgName) \(.InstalledVersion) \(.VulnerabilityID), fixed in \(.FixedVersion // "?"), found in \(.PkgPath // $t)"
+                       + (if (.PkgPath // "") == "" and .PkgName == "setuptools"
+                          then " (with no path this is the setuptools that pip vendors, listed in pip/_vendor/vendor.txt: remove pip from the final image after installing requirements)"
+                          else "" end)'
       - name: Clean install on this fresh machine
         run: |
           APP_IMAGE=app:candidate APP_PORT=8000 docker compose -p clean up -d
