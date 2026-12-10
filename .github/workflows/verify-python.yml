@@ -76,6 +76,14 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: "1"
           ignore-unfixed: true
+      - name: Where each image finding sits
+        if: failure()
+        # Trivy's table names the package but not the file it was read from (a package vendored inside
+        # another, say), which is what a fix needs.
+        run: |
+          trivy image --quiet --format json --severity HIGH,CRITICAL --ignore-unfixed app:candidate \
+            | jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]?
+                     | "finding: \(.PkgName) \(.InstalledVersion) \(.VulnerabilityID), fixed in \(.FixedVersion // "?"), found in \(.PkgPath // $t)"'
       - name: Clean install on this fresh machine
         run: |
           APP_IMAGE=app:candidate APP_PORT=8000 docker compose -p clean up -d
