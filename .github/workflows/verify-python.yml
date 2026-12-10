@@ -14,7 +14,11 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
   # The verifier's own toolchain, pinned so a new tool release cannot change a verdict.
   # Kept in step with infra/sandbox/Dockerfile.tools and the factory CI.
-  TOOLS: pytest==8.3.4 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2 pip-audit==2.10.1 semgrep==1.188.0
+  # The scanners get their own environment: their dependencies (for example semgrep's click pin)
+  # must never have to agree with the app's own pins.
+  TOOLS: pytest==8.3.4 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2
+  SCAN_TOOLS: pip-audit==2.10.1 semgrep==1.188.0
+  SCAN: /tmp/scan/bin
 
 jobs:
   gates:
@@ -26,7 +30,9 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Install
-        run: pip install -q -r requirements.txt $TOOLS  # unquoted on purpose: a list of pins
+        run: |
+          pip install -q -r requirements.txt $TOOLS  # unquoted on purpose: a list of pins
+          python -m venv /tmp/scan && $SCAN/pip install -q $SCAN_TOOLS
       - name: Frozen tests and CI unchanged
         uses: MahmoudRashaideh75/uasf-verifier/frozen@main
       - name: Lint
@@ -42,9 +48,9 @@ jobs:
       - name: Requirement trace
         uses: MahmoudRashaideh75/uasf-verifier/trace@main
       - name: Static analysis (Semgrep)
-        run: semgrep scan --config p/python --config p/secrets --error --severity ERROR --quiet
+        run: $SCAN/semgrep scan --config p/python --config p/secrets --error --severity ERROR --quiet
       - name: Dependency audit
-        run: pip-audit -r requirements.txt --strict
+        run: $SCAN/pip-audit -r requirements.txt --strict
       - name: Secrets in history (gitleaks)
         run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 detect --source /repo --no-banner
       - uses: actions/upload-artifact@v4
