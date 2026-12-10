@@ -16,7 +16,7 @@ env:
   # Kept in step with infra/sandbox/Dockerfile.tools and the factory CI.
   # The scanners get their own environment: their dependencies (for example semgrep's click pin)
   # must never have to agree with the app's own pins.
-  TOOLS: pytest==8.3.4 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2
+  TOOLS: pytest==9.2.0 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2
   SCAN_TOOLS: pip-audit==2.10.1 semgrep==1.188.0
   SCAN: /tmp/scan/bin
 
@@ -31,7 +31,9 @@ jobs:
         with: { python-version: "3.12" }
       - name: Install
         run: |
-          pip install -q -r requirements.txt $TOOLS  # unquoted on purpose: a list of pins
+          pip install -q -r requirements.txt
+          # A second install, not one resolve: the verifier's own test tools win over any the app pins.
+          pip install -q $TOOLS  # unquoted on purpose: a list of pins
           python -m venv /tmp/scan && $SCAN/pip install -q $SCAN_TOOLS
       - name: Frozen tests and CI unchanged
         uses: MahmoudRashaideh75/uasf-verifier/frozen@main
