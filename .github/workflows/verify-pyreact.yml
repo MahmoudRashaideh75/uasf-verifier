@@ -1,0 +1,142 @@
+# UASF verifier for python-react-postgres apps: the judge. Called by each app repository.
+# It runs on fresh GitHub machines, never on the factory VPS. Only a release that passes
+# every gate and the clean install is signed; the VPS deploys signed images only.
+name: verify-pyreact
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # The verifier's own toolchain, pinned so a new tool release cannot change a verdict.
+  # Kept in step with infra/sandbox/Dockerfile.tools and the factory CI.
+  # The scanners get their own environment: their dependencies (for example semgrep's click pin)
+  # must never have to agree with the app's own pins.
+  TOOLS: pytest==9.2.0 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2
+  SCAN_TOOLS: pip-audit==2.10.1 semgrep==1.188.0
+  SCAN: /tmp/scan/bin
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      db:
+        image: postgres:17-bookworm
+        env: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U app -d app" --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgresql+psycopg://app:app@127.0.0.1:5432/app
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: Install
+        run: |
+          (cd web && npm ci --ignore-scripts --no-audit --no-fund)
+          pip install -q -r requirements.txt
+          # A second install, not one resolve: the verifier's own test tools win over any the app pins.
+          pip install -q $TOOLS  # unquoted on purpose: a list of pins
+          python -m venv /tmp/scan && $SCAN/pip install -q $SCAN_TOOLS
+      - name: Frozen tests and CI unchanged
+        uses: MahmoudRashaideh75/uasf-verifier/frozen@main
+      - name: Lint
+        run: ruff check . && (cd web && npm run -s lint)
+      - name: Type check
+        run: cd web && npm run -s typecheck
+      - name: Unit tests
+        run: pytest -q tests/unit --junitxml=reports/unit.xml && (cd web && npx vitest run)
+      - name: Web build
+        run: cd web && npx vite build
+      - name: Migrations apply to an empty database
+        run: alembic upgrade head
+      - name: Acceptance tests against a local server
+        run: |
+          export OWNER_EMAIL=owner@example.com OWNER_PASSWORD=uasf-test-password  # the test owner, STACK.md
+          uvicorn app.main:app --port 8000 & sleep 3
+          BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/acceptance.xml
+      - name: Requirement trace
+        uses: MahmoudRashaideh75/uasf-verifier/trace@main
+      - name: Static analysis (Semgrep)
+        run: $SCAN/semgrep scan --config p/python --config p/typescript --config p/react --config p/secrets --error --severity ERROR --quiet
+      - name: Dependency audit
+        run: $SCAN/pip-audit -r requirements.txt --strict && (cd web && npm audit --omit=dev --audit-level=high)
+      - name: Secrets in history (gitleaks)
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 detect --source /repo --no-banner
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: gate-reports, path: reports/ }
+
+  release:
+    needs: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t app:candidate .
+      - name: Image scan (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0 (its own actions are pinned by commit)
+        with:
+          image-ref: app:candidate
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+      - name: Where each image finding sits
+        if: failure()
+        # Trivy's table names the package but not the file it was read from (a package vendored inside
+        # another, say), which is what a fix needs.
+        run: |
+          trivy image --quiet --format json --severity HIGH,CRITICAL --ignore-unfixed app:candidate \
+            | jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]?
+                     | "finding: \(.PkgName) \(.InstalledVersion) \(.VulnerabilityID), fixed in \(.FixedVersion // "?"), found in \(.PkgPath // $t)"
+                       + (if (.PkgPath // "") == "" and .PkgName == "setuptools"
+                          then " (with no path this is the setuptools that pip vendors, listed in pip/_vendor/vendor.txt: remove pip from the final image after installing requirements)"
+                          else "" end)'
+      - name: Clean install on this fresh machine
+        run: |
+          APP_IMAGE=app:candidate APP_PORT=8000 docker compose -p clean up -d
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/healthz && break; sleep 2; done
+          pip install -q $TOOLS
+          BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/clean-install.xml
+          docker compose -p clean down -v
+      - name: Trace on the clean install
+        uses: MahmoudRashaideh75/uasf-verifier/trace@main
+        with: { junit: reports/clean-install.xml }
+      - name: Push
+        id: push
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tag="${IMAGE}:${GITHUB_SHA}"
+          docker tag app:candidate "$tag" && docker push "$tag"
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$tag" | cut -d@ -f2)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610  # v0.24.0
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: reports/sbom.spdx.json
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3.9.1
+      - name: Sign image and attach SBOM (keyless, identity = this workflow)
+        run: |
+          ref="${IMAGE}@${{ steps.push.outputs.digest }}"
+          cosign sign --yes "$ref"
+          cosign attest --yes --type spdxjson --predicate reports/sbom.spdx.json "$ref"
+      - name: Release record
+        run: |
+          echo "{\"image\": \"${IMAGE}@${{ steps.push.outputs.digest }}\", \"commit\": \"${GITHUB_SHA}\"}" > reports/release.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: release-reports, path: reports/ }
