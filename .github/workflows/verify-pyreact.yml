@@ -70,8 +70,16 @@ jobs:
         run: $SCAN/semgrep scan --config p/python --config p/typescript --config p/react --config p/secrets --error --severity ERROR --quiet
       - name: Dependency audit
         run: $SCAN/pip-audit -r requirements.txt --strict && (cd web && npm audit --omit=dev --audit-level=high)
+      - name: Secrets allowlist covers test fixtures only
+        # gitleaks honours .gitleaksignore (one fingerprint per line: commit:path:rule:line). Only test
+        # fixtures may be listed: an entry for any other path fails the build.
+        run: |
+          [ -f .gitleaksignore ] || exit 0
+          bad=$(grep -vE '^[[:space:]]*(#|$)' .gitleaksignore | awk -F: '$2 !~ /^tests\// {print}')
+          if [ -n "$bad" ]; then echo "::error::.gitleaksignore may list only files under tests/:"; echo "$bad"; exit 1; fi
       - name: Secrets in history (gitleaks)
-        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 detect --source /repo --no-banner
+        # --redact keeps the value out of the log; --verbose names the commit, file, line and fingerprint.
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 detect --source /repo --no-banner --verbose --redact
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: gate-reports, path: reports/ }
@@ -106,6 +114,8 @@ jobs:
                           else "" end)'
       - name: Clean install on this fresh machine
         run: |
+          # No defaults in compose.yml: a random database password and the test owner, set here.
+          export DB_PASSWORD=$(openssl rand -hex 16) OWNER_EMAIL=owner@example.com OWNER_PASSWORD=uasf-test-password
           APP_IMAGE=app:candidate APP_PORT=8000 docker compose -p clean up -d
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/healthz && break; sleep 2; done
           pip install -q $TOOLS
