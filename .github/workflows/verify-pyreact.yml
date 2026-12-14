@@ -154,7 +154,14 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with: { name: candidate-image, path: handoff }
       - name: The image is the one that passed the gates
-        run: echo "${{ needs.release.outputs.image_sha256 }}  handoff/candidate.tar.gz" | sha256sum -c -
+        # The release runner ran app code, so its outputs are data: passed as variables, never as shell source.
+        env:
+          IMAGE_SHA256: ${{ needs.release.outputs.image_sha256 }}
+          FROZEN_ROOT: ${{ needs.release.outputs.frozen_root }}
+        run: |
+          [[ "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ && "$FROZEN_ROOT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::malformed hand-off hashes"; exit 1; }
+          echo "$IMAGE_SHA256  handoff/candidate.tar.gz" | sha256sum -c -
+          mkdir -p reports
       - name: Push
         id: push
         run: |
