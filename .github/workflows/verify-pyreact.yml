@@ -5,10 +5,9 @@ name: verify-pyreact
 on:
   workflow_call:
 
+# Read-only by default: only the publish job, which runs no app code, may push and sign.
 permissions:
   contents: read
-  packages: write
-  id-token: write
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
@@ -34,11 +33,11 @@ jobs:
     env:
       DATABASE_URL: postgresql+psycopg://app:app@127.0.0.1:5432/app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with: { fetch-depth: 0 }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with: { python-version: "3.12" }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with: { node-version: "22" }
       - name: Install
         run: |
@@ -48,7 +47,7 @@ jobs:
           pip install -q $TOOLS  # unquoted on purpose: a list of pins
           python -m venv /tmp/scan && $SCAN/pip install -q $SCAN_TOOLS
       - name: Frozen tests and CI unchanged
-        uses: MahmoudRashaideh75/uasf-verifier/frozen@main
+        uses: MahmoudRashaideh75/uasf-verifier/frozen@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
       - name: Lint
         run: ruff check . && (cd web && npm run -s lint)
       - name: Type check
@@ -65,7 +64,7 @@ jobs:
           uvicorn app.main:app --port 8000 & sleep 3
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/acceptance.xml
       - name: Requirement trace
-        uses: MahmoudRashaideh75/uasf-verifier/trace@main
+        uses: MahmoudRashaideh75/uasf-verifier/trace@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
       - name: Static analysis (Semgrep)
         run: $SCAN/semgrep scan --config p/python --config p/typescript --config p/react --config p/secrets --error --severity ERROR --quiet
       - name: Dependency audit
@@ -80,7 +79,7 @@ jobs:
       - name: Secrets in history (gitleaks)
         # --redact keeps the value out of the log; --verbose names the commit, file, line and fingerprint.
         run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2 detect --source /repo --no-banner --verbose --redact
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always()
         with: { name: gate-reports, path: reports/ }
 
@@ -89,9 +88,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      digest: ${{ steps.push.outputs.digest }}
+      image_sha256: ${{ steps.hand.outputs.image_sha256 }}
+      frozen_root: ${{ steps.hand.outputs.frozen_root }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: Build image
         run: docker build -t app:candidate .
       - name: Image scan (Trivy)
@@ -122,11 +122,43 @@ jobs:
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/clean-install.xml
           docker compose -p clean down -v
       - name: Trace on the clean install
-        uses: MahmoudRashaideh75/uasf-verifier/trace@main
+        uses: MahmoudRashaideh75/uasf-verifier/trace@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
         with: { junit: reports/clean-install.xml }
+      - name: Hand the tested image to the signer
+        id: hand
+        run: |
+          mkdir -p handoff
+          docker save app:candidate | gzip -n > handoff/candidate.tar.gz
+          echo "image_sha256=$(sha256sum handoff/candidate.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "frozen_root=$(sha256sum docs/frozen.sha256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with: { name: candidate-image, path: handoff/candidate.tar.gz, retention-days: 1 }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: always()
+        with: { name: release-reports, path: reports/ }
+
+  # The signer (UASF-13): a fresh machine that never checks out or runs the app's code. It receives only
+  # the image the release job built and tested, checks it is the same file by its hash, then pushes,
+  # signs and attests it. Only this job holds the package and signing permissions.
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with: { name: candidate-image, path: handoff }
+      - name: The image is the one that passed the gates
+        run: echo "${{ needs.release.outputs.image_sha256 }}  handoff/candidate.tar.gz" | sha256sum -c -
       - name: Push
         id: push
         run: |
+          docker load -i handoff/candidate.tar.gz
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           tag="${IMAGE}:${GITHUB_SHA}"
           docker tag app:candidate "$tag" && docker push "$tag"
@@ -139,14 +171,27 @@ jobs:
           format: spdx-json
           output-file: reports/sbom.spdx.json
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3.9.1
-      - name: Sign image and attach SBOM (keyless, identity = this workflow)
+      # The verifier's own commit is bound by the signing certificate (Fulcio records the workflow's commit).
+      - name: Release record (UASF-14) binding source, run, frozen tests, image and SBOM
+        env:
+          REPO: ${{ github.repository }}
+          FROZEN_ROOT: ${{ needs.release.outputs.frozen_root }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          jq -n --arg repository "$REPO" --arg commit "$GITHUB_SHA" \
+            --arg workflow "$GITHUB_WORKFLOW_REF" --arg run_id "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg frozen "$FROZEN_ROOT" --arg digest "$DIGEST" --arg sbom "$(sha256sum reports/sbom.spdx.json | cut -d' ' -f1)" \
+            '{repository: $repository, commit: $commit, caller_workflow: $workflow,
+              run_id: $run_id, run_attempt: $attempt, frozen_root: $frozen, image_digest: $digest, sbom_sha256: $sbom}' \
+            > reports/release.json
+          cat reports/release.json
+      - name: Sign the image, attach the SBOM and the release record (keyless, identity = this workflow)
         run: |
           ref="${IMAGE}@${{ steps.push.outputs.digest }}"
           cosign sign --yes "$ref"
           cosign attest --yes --type spdxjson --predicate reports/sbom.spdx.json "$ref"
-      - name: Release record
-        run: |
-          echo "{\"image\": \"${IMAGE}@${{ steps.push.outputs.digest }}\", \"commit\": \"${GITHUB_SHA}\"}" > reports/release.json
-      - uses: actions/upload-artifact@v4
+          cosign attest --yes --type https://github.com/MahmoudRashaideh75/uasf-verifier/release/v1 \
+            --predicate reports/release.json "$ref"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always()
-        with: { name: release-reports, path: reports/ }
+        with: { name: publish-reports, path: reports/ }
