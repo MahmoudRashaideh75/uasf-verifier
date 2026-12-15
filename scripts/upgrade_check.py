@@ -64,6 +64,15 @@ def snapshot(url: str) -> dict:
                 total = conn.execute(sa.select(sa.func.coalesce(sa.func.sum(c), 0))).scalar_one()
                 sums[c.name] = str(Decimal(str(total)).normalize())
             out[name] = {"rows": rows, "sums": sums}
+            # Each existing row's numbers by key, so an upgrade that also inserts rows is still checked row by row.
+            pk = list(table.primary_key.columns)
+            if pk and numeric:
+                values = {}
+                for r in conn.execute(sa.select(*pk, *numeric)):
+                    key = json.dumps([str(v) for v in r[:len(pk)]])
+                    values[key] = {c.name: None if v is None else str(Decimal(str(v)).normalize())
+                                   for c, v in zip(numeric, r[len(pk):], strict=True)}
+                out[name]["by_key"] = values
     engine.dispose()
     return out
 
@@ -80,8 +89,14 @@ def compare(before: dict, after: dict) -> list[str]:
         for col, total in sorted(b["sums"].items()):
             if col not in a["sums"]:
                 problems.append(f"{name}.{col} (total {total}) is gone or no longer a number after the upgrade")
-            elif a["rows"] == b["rows"] and Decimal(a["sums"][col]) != Decimal(total):
+            elif "by_key" not in b and a["rows"] == b["rows"] and Decimal(a["sums"][col]) != Decimal(total):
                 problems.append(f"{name}.{col} totals {a['sums'][col]} after the upgrade, {total} before")
+        changed = [k for k, vals in (b.get("by_key") or {}).items()
+                   if k not in (a.get("by_key") or {})
+                   or any(col in a["sums"] and a["by_key"][k].get(col) != v for col, v in vals.items())]
+        if changed:
+            problems.append(f"{name}: {len(changed)} existing rows are gone or have other numbers after the upgrade "
+                            f"(keys {', '.join(changed[:5])})")
     return problems
 
 
@@ -105,6 +120,12 @@ def main(argv: list[str]) -> int:
         before, after = (json.loads(Path(p).read_text()) for p in args)
         problems = compare(before, after)
         rows = sum(t["rows"] for t in before.values())
+        if not rows:
+            # The earlier version's tests left no data (they failed early, or clean up after themselves): an
+            # empty upgrade proves nothing, so say so instead of reporting "no data lost".
+            print("::warning::inconclusive: the earlier version's tests left no data, so the upgrade ran on an "
+                  "empty database")
+            return 0
         print(f"{rows} rows in {len(before)} tables before the upgrade; "
               + ("no data lost" if not problems else f"{len(problems)} problems:"))
         for p in problems:

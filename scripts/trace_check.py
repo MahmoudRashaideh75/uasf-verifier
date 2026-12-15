@@ -54,9 +54,10 @@ def repeat_tested(junit: Path) -> set[str]:
     for case in root.iter("testcase"):
         if any(case.find(t) is not None for t in ("failure", "error", "skipped")):
             continue
-        props = {p.get("name"): p.get("value", "") for p in case.iter("property")}
-        if props.get("repeat_safe") == "1":
-            out |= {c.strip() for c in props.get("req", "").split(",") if c.strip()}
+        props = list(case.iter("property"))
+        if any(p.get("name") == "repeat_safe" and p.get("value") == "1" for p in props):
+            out |= {c.strip() for p in props if p.get("name") == "req"
+                    for c in str(p.get("value", "")).split(",") if c.strip()}
     return out
 
 
