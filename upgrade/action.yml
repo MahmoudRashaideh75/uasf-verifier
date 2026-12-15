@@ -22,6 +22,10 @@ runs:
         echo "Filling a database at $base, then upgrading it to $GITHUB_SHA"
         git worktree add -q /tmp/prev "$base"
         cd /tmp/prev
+        # The earlier version runs with its own declared packages; the test tools come from the job's install.
+        python -m venv --system-site-packages /tmp/prevenv
+        /tmp/prevenv/bin/pip install -q -r requirements.txt
+        export PATH="/tmp/prevenv/bin:$PATH"
         alembic upgrade head
         (cd web && npm ci --ignore-scripts --no-audit --no-fund >/dev/null && npx vite build >/dev/null) \
           || echo "The earlier web app did not build: its screen tests will add no data."
@@ -34,6 +38,7 @@ runs:
           --junitxml="$GITHUB_WORKSPACE/reports/upgrade-fill.xml" >/dev/null \
           || echo "Some of the earlier version's tests failed; the data they created is still used."
         kill "$app"; wait "$app" 2>/dev/null || true
+        export PATH="${PATH#/tmp/prevenv/bin:}"
         cd "$GITHUB_WORKSPACE"
         python "$CHECK" snapshot "$DATABASE_URL" reports/upgrade-before.json
         alembic upgrade head
