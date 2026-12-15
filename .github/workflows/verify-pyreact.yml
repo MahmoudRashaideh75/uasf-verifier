@@ -22,7 +22,7 @@ env:
 jobs:
   gates:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     services:
       db:
         image: postgres:17-bookworm
@@ -58,6 +58,9 @@ jobs:
         run: pytest -q tests/unit --junitxml=reports/unit.xml && (cd web && npx vitest run)
       - name: Web build
         run: cd web && npx vite build
+      - name: Upgrade a database filled at the previous schema (UASF-10)
+        uses: MahmoudRashaideh75/uasf-verifier/upgrade@e8f4ba4092ce167fbda5dfa374bfb83e50b1c14b  # reviewed revision
+        with: { database-url: "${{ env.DATABASE_URL }}" }
       - name: Migrations apply to an empty database
         run: alembic upgrade head
       - name: Acceptance tests against a local server
@@ -66,7 +69,7 @@ jobs:
           uvicorn app.main:app --port 8000 & sleep 3
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/acceptance.xml
       - name: Requirement trace
-        uses: MahmoudRashaideh75/uasf-verifier/trace@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
+        uses: MahmoudRashaideh75/uasf-verifier/trace@e8f4ba4092ce167fbda5dfa374bfb83e50b1c14b  # reviewed revision
       - name: Static analysis (Semgrep)
         run: $SCAN/semgrep scan --config p/python --config p/typescript --config p/react --config p/secrets --error --severity ERROR --quiet
       - name: Dependency audit
@@ -124,7 +127,7 @@ jobs:
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/clean-install.xml
           docker compose -p clean down -v
       - name: Trace on the clean install
-        uses: MahmoudRashaideh75/uasf-verifier/trace@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
+        uses: MahmoudRashaideh75/uasf-verifier/trace@e8f4ba4092ce167fbda5dfa374bfb83e50b1c14b  # reviewed revision
         with: { junit: reports/clean-install.xml }
       - name: Hand the tested image to the signer
         id: hand
