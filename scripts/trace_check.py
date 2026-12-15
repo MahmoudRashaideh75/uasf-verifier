@@ -41,6 +41,26 @@ def criteria(requirements: Path) -> dict[str, str]:
     return out
 
 
+def repeat_safe(requirements: Path) -> set[str]:
+    """Criteria with repeat_safe: true: an action that must take effect once however often it is sent."""
+    data = yaml.safe_load(requirements.read_text()) or {}
+    return {str(c["id"]) for r in data.get("requirements", []) for c in r.get("criteria", []) if c.get("repeat_safe") is True}
+
+
+def repeat_tested(junit: Path) -> set[str]:
+    """Criteria with a passing test that carries the repeat_safe mark (recorded by the template's conftest)."""
+    out: set[str] = set()
+    root = ET.parse(junit).getroot()  # noqa: S314 - as in coverage()
+    for case in root.iter("testcase"):
+        if any(case.find(t) is not None for t in ("failure", "error", "skipped")):
+            continue
+        props = list(case.iter("property"))
+        if any(p.get("name") == "repeat_safe" and p.get("value") == "1" for p in props):
+            out |= {c.strip() for p in props if p.get("name") == "req"
+                    for c in str(p.get("value", "")).split(",") if c.strip()}
+    return out
+
+
 def coverage(junit: Path) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
     """Map criterion id -> passing tests, -> failing or skipped tests, and -> tests that errored in
     setup (pytest's JUnit <error message="failed on setup ...">: the test body never ran). A teardown
@@ -99,6 +119,13 @@ def main(argv: list[str] | None = None) -> int:
         crit = {c: crit[c] for c in wanted}
     must = None if a.must is None else {c.strip() for c in a.must.split(",") if c.strip()}
     passed, failed, errored = coverage(a.junit)
+    # Without --only (the verifier, the factory's final gate) an action that must not happen twice needs a
+    # passing test that sends it again; passing tests that send it once do not cover it.
+    if not a.only:
+        safe = repeat_tested(a.junit)
+        for cid in repeat_safe(a.requirements) - safe:
+            if cid in passed:
+                failed.setdefault(cid, []).append("(no passing @pytest.mark.repeat_safe test)")
     lines = ["| Criterion | Text | Status | Tests |", "|---|---|---|---|"]
     missing, pending = [], []
     for cid, text in crit.items():

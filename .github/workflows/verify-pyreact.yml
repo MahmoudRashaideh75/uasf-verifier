@@ -22,7 +22,7 @@ env:
 jobs:
   gates:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     services:
       db:
         image: postgres:17-bookworm
@@ -58,6 +58,9 @@ jobs:
         run: pytest -q tests/unit --junitxml=reports/unit.xml && (cd web && npx vitest run)
       - name: Web build
         run: cd web && npx vite build
+      - name: Upgrade a database filled at the previous schema (UASF-10)
+        uses: MahmoudRashaideh75/uasf-verifier/upgrade@5af91ec0cb0d6f27dbe3470db966af979acb5747  # reviewed revision
+        with: { database-url: "${{ env.DATABASE_URL }}" }
       - name: Migrations apply to an empty database
         run: alembic upgrade head
       - name: Acceptance tests against a local server
@@ -66,7 +69,7 @@ jobs:
           uvicorn app.main:app --port 8000 & sleep 3
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/acceptance.xml
       - name: Requirement trace
-        uses: MahmoudRashaideh75/uasf-verifier/trace@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
+        uses: MahmoudRashaideh75/uasf-verifier/trace@5af91ec0cb0d6f27dbe3470db966af979acb5747  # reviewed revision
       - name: Static analysis (Semgrep)
         run: $SCAN/semgrep scan --config p/python --config p/typescript --config p/react --config p/secrets --error --severity ERROR --quiet
       - name: Dependency audit
@@ -91,7 +94,6 @@ jobs:
     timeout-minutes: 20
     outputs:
       image_sha256: ${{ steps.hand.outputs.image_sha256 }}
-      frozen_root: ${{ steps.hand.outputs.frozen_root }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: Build image
@@ -125,7 +127,7 @@ jobs:
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/clean-install.xml
           docker compose -p clean down -v
       - name: Trace on the clean install
-        uses: MahmoudRashaideh75/uasf-verifier/trace@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
+        uses: MahmoudRashaideh75/uasf-verifier/trace@5af91ec0cb0d6f27dbe3470db966af979acb5747  # reviewed revision
         with: { junit: reports/clean-install.xml }
       - name: Hand the tested image to the signer
         id: hand
@@ -133,7 +135,6 @@ jobs:
           mkdir -p handoff
           docker save app:candidate | gzip -n > handoff/candidate.tar.gz
           echo "image_sha256=$(sha256sum handoff/candidate.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "frozen_root=$(sha256sum docs/frozen.sha256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with: { name: candidate-image, path: handoff/candidate.tar.gz, retention-days: 1 }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
@@ -156,13 +157,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with: { name: candidate-image, path: handoff }
+      # The frozen manifest is read here, from the commit, not from the release runner that ran app code (UASF-15).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with: { sparse-checkout: docs/frozen.sha256, sparse-checkout-cone-mode: false, persist-credentials: false, path: source }
       - name: The image is the one that passed the gates
         # The release runner ran app code, so its outputs are data: passed as variables, never as shell source.
         env:
           IMAGE_SHA256: ${{ needs.release.outputs.image_sha256 }}
-          FROZEN_ROOT: ${{ needs.release.outputs.frozen_root }}
         run: |
-          [[ "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ && "$FROZEN_ROOT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::malformed hand-off hashes"; exit 1; }
+          [[ "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::malformed hand-off hash"; exit 1; }
           echo "$IMAGE_SHA256  handoff/candidate.tar.gz" | sha256sum -c -
           mkdir -p reports
       - name: Push
@@ -185,9 +188,9 @@ jobs:
       - name: Release record (UASF-14) binding source, run, frozen tests, image and SBOM
         env:
           REPO: ${{ github.repository }}
-          FROZEN_ROOT: ${{ needs.release.outputs.frozen_root }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
+          FROZEN_ROOT=$(sha256sum source/docs/frozen.sha256 | cut -d' ' -f1)
           jq -n --arg repository "$REPO" --arg commit "$GITHUB_SHA" \
             --arg workflow "$GITHUB_WORKFLOW_REF" --arg run_id "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             --arg frozen "$FROZEN_ROOT" --arg digest "$DIGEST" --arg sbom "$(sha256sum reports/sbom.spdx.json | cut -d' ' -f1)" \

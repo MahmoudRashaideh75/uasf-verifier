@@ -1,0 +1,48 @@
+name: uasf-upgrade
+description: >-
+  Upgrade a populated database (UASF-10). Fills the database at the nearest earlier version whose migrations
+  differ (that version's own acceptance tests create the data through its own pages and endpoints), applies
+  this version's migrations, and fails when a table, a row or a numeric total is lost. Leaves an empty schema.
+inputs:
+  database-url: { description: SQLAlchemy URL of the empty job database, required: true }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        DATABASE_URL: ${{ inputs.database-url }}
+        CHECK: ${{ github.action_path }}/../scripts/upgrade_check.py
+      run: |
+        mkdir -p reports
+        base=$(python "$CHECK" base)
+        if [ -z "$base" ]; then
+          echo "No earlier version with a different schema in this history: nothing to upgrade from."
+          exit 0
+        fi
+        echo "Filling a database at $base, then upgrading it to $GITHUB_SHA"
+        git worktree add -q /tmp/prev "$base"
+        cd /tmp/prev
+        # The earlier version runs with its own declared packages; the test tools come from the job's install.
+        python -m venv --system-site-packages /tmp/prevenv
+        /tmp/prevenv/bin/pip install -q -r requirements.txt
+        export PATH="/tmp/prevenv/bin:$PATH"
+        alembic upgrade head
+        (cd web && npm ci --ignore-scripts --no-audit --no-fund >/dev/null && npx vite build >/dev/null) \
+          || echo "The earlier web app did not build: its screen tests will add no data."
+        export OWNER_EMAIL=owner@example.com OWNER_PASSWORD=uasf-test-password  # the test owner, STACK.md
+        uvicorn app.main:app --port 8001 > "$GITHUB_WORKSPACE/reports/upgrade-prev-app.log" 2>&1 &
+        app=$!
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:8001/healthz >/dev/null && break; sleep 2; done
+        # Failures here are the earlier version's, already judged when it was built: only its data matters.
+        BASE_URL=http://127.0.0.1:8001 timeout 1200 pytest -q -p no:cacheprovider tests/acceptance \
+          --junitxml="$GITHUB_WORKSPACE/reports/upgrade-fill.xml" >/dev/null \
+          || echo "Some of the earlier version's tests failed; the data they created is still used."
+        kill "$app"; wait "$app" 2>/dev/null || true
+        export PATH="${PATH#/tmp/prevenv/bin:}"
+        cd "$GITHUB_WORKSPACE"
+        python "$CHECK" snapshot "$DATABASE_URL" reports/upgrade-before.json
+        alembic upgrade head
+        python "$CHECK" snapshot "$DATABASE_URL" reports/upgrade-after.json
+        python "$CHECK" compare reports/upgrade-before.json reports/upgrade-after.json
+        python "$CHECK" reset "$DATABASE_URL"
+        git worktree remove --force /tmp/prev
