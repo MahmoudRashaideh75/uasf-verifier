@@ -47,6 +47,8 @@ jobs:
           pip install -q $TOOLS  # unquoted on purpose: a list of pins
           # Headless Chromium for the screen tests (the `page` fixture), same pin as the factory's images.
           python -m playwright install --with-deps --only-shell chromium
+          npm install -g --no-audit --no-fund axe-core@4.14.1  # the screen tests' accessibility check
+          echo "UASF_AXE=$(npm root -g)/axe-core/axe.min.js" >> "$GITHUB_ENV"
           python -m venv /tmp/scan && $SCAN/pip install -q $SCAN_TOOLS
       - name: Frozen tests and CI unchanged
         uses: MahmoudRashaideh75/uasf-verifier/frozen@a2637f2ad8a03746ca9c7ccafe7734e4eeb6770a  # reviewed revision
@@ -122,6 +124,8 @@ jobs:
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/healthz && break; sleep 2; done
           pip install -q $TOOLS
           python -m playwright install --with-deps --only-shell chromium
+          npm install -g --no-audit --no-fund axe-core@4.14.1  # the screen tests' accessibility check
+          export UASF_AXE="$(npm root -g)/axe-core/axe.min.js"
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/clean-install.xml
           docker compose -p clean down -v
       - name: Trace on the clean install
