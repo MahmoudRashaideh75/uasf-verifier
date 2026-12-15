@@ -16,7 +16,7 @@ env:
   # Kept in step with infra/sandbox/Dockerfile.tools and the factory CI.
   # The scanners get their own environment: their dependencies (for example semgrep's click pin)
   # must never have to agree with the app's own pins.
-  TOOLS: pytest==9.2.0 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2
+  TOOLS: pytest==9.2.0 httpx==0.28.1 ruff==0.8.4 pyyaml==6.0.2 playwright==1.66.0
   SCAN_TOOLS: pip-audit==2.10.1 semgrep==1.188.0
   SCAN: /tmp/scan/bin
 
@@ -46,6 +46,8 @@ jobs:
           pip install -q -r requirements.txt
           # A second install, not one resolve: the verifier's own test tools win over any the app pins.
           pip install -q $TOOLS  # unquoted on purpose: a list of pins
+          # Headless Chromium for the screen tests (the `page` fixture), same pin as the factory's images.
+          python -m playwright install --with-deps --only-shell chromium
           python -m venv /tmp/scan && $SCAN/pip install -q $SCAN_TOOLS
       - name: Frozen tests and CI unchanged
         uses: MahmoudRashaideh75/uasf-verifier/frozen@main
@@ -119,6 +121,7 @@ jobs:
           APP_IMAGE=app:candidate APP_PORT=8000 docker compose -p clean up -d
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/healthz && break; sleep 2; done
           pip install -q $TOOLS
+          python -m playwright install --with-deps --only-shell chromium
           BASE_URL=http://127.0.0.1:8000 pytest -q tests/acceptance --junitxml=reports/clean-install.xml
           docker compose -p clean down -v
       - name: Trace on the clean install
